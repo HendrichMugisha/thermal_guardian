@@ -9,12 +9,17 @@ from collections import deque
 # 1. CONFIGURATION
 # ==========================================
 # CHANGE THIS to your Arduino's actual port (e.g., 'COM3' on Windows, '/dev/ttyUSB0' on Mac/Linux)
-COM_PORT = 'COM3' 
+COM_PORT = 'COM6' 
 BAUD_RATE = 9600
 
 # PoC Hardcoded Variables
-AMBIENT_TEMP_C = 25.0  # Kept constant as you requested
+AMBIENT_TEMP_C = 30.0  # Kept constant as decided
 TRIGGER_THRESHOLD = 0.80 # 80% Probability
+
+# --- SIMULATION SETTINGS ---
+SIMULATION_MODE = True       # Set to False to use real room temperature
+virtual_heat_modifier = 0.0  # Starts at 0
+HEAT_SPIKE_RATE = 2.5        # Degrees to add per loop (simulates aggressive thermal event)
 
 # ==========================================
 # 2. LOAD THE ML BRAIN
@@ -44,47 +49,62 @@ except Exception as e:
 # ==========================================
 # 4. THE LIVE MAIN LOOP
 # ==========================================
+print("Starting live loop. Waiting for data...")
+
 while True:
     try:
-        # Read the line from Arduino and decode it from bytes to string
         if arduino.in_waiting > 0:
-            raw_data = arduino.readline().decode('utf-8').strip()
+            # 1. Read the raw bytes directly to see exactly what arrives
+            raw_bytes = arduino.readline()
+            # print(f"\n[DEBUG 1] Raw bytes received: {raw_bytes}")
             
-            # Skip empty lines or malformed data
+            # 2. Decode and clean the string
+            raw_data = raw_bytes.decode('utf-8', errors='ignore').strip()
+            # print(f"[DEBUG 2] Decoded string: '{raw_data}'")
+            
+            # Skip empty lines
             if not raw_data:
+                # print("[DEBUG 3] String was empty, skipping.")
                 continue
                 
-            current_temp = float(raw_data)
-            current_time = time.time()
+            # 3. Attempt to convert straight to a float
+            try:
+                current_temp = float(raw_data)
+                # print(f"[DEBUG 4] Success! Float converted: {current_temp}")
+            except ValueError:
+                # print(f"[DEBUG ERROR] Could not convert '{raw_data}' to a number! Skipping.")
+                
+                continue
             
-            # Add to history
+            # ==========================================
+            # --- FAULT INJECTION (VIRTUAL HEAT) ---
+            # ==========================================
+            if SIMULATION_MODE:
+                virtual_heat_modifier += HEAT_SPIKE_RATE
+                current_temp += virtual_heat_modifier
+                print(f"[SIMULATION] Artificial Heat Added: +{virtual_heat_modifier:.1f}°C")
+            
+            # --- If we make it here, we have a valid temperature! ---
+            current_time = time.time()
             history.append((current_time, current_temp))
             
-            # We need at least 2 readings to calculate a rate of rise
             if len(history) < 2:
                 print(f"Temp: {current_temp}°C | Initializing history...")
                 continue
                 
-            # --- Feature Engineering (Live) ---
+            # --- Feature Engineering ---
             rates = []
-            # Calculate the rate of rise for the recent history window
             for i in range(1, len(history)):
                 t_diff = history[i][0] - history[i-1][0]
                 temp_diff = history[i][1] - history[i-1][1]
                 rate = temp_diff / t_diff if t_diff > 0 else 0
                 rates.append(rate)
             
-            # 1. Rolling Rise Rate (Average of the recent rates)
             rolling_rise_rate = sum(rates) / len(rates)
-            
-            # 2. MaxTemp Squared
             temp_squared = current_temp ** 2
-            
-            # 3. Interaction Term
             temp_x_rate = current_temp * rolling_rise_rate
             
-            # --- Prepare Data for Model ---
-            # Must exactly match the order saved in the joblib dictionary!
+            # --- Predict ---
             live_data = pd.DataFrame([{
                 'MaxTemp_C': current_temp,
                 'AmbientTemp_C': AMBIENT_TEMP_C,
@@ -93,31 +113,28 @@ while True:
                 'Temp_x_Rate': temp_x_rate
             }], columns=features_order)
             
-            # Scale and Predict
             live_data_scaled = scaler.transform(live_data)
             prediction = model.predict(live_data_scaled)[0]
-            
-            # Clip probability between 0 and 1
             probability = np.clip(prediction, 0.0, 1.0)
             
             # --- Decision Engine ---
             status = "NORMAL"
             if probability >= TRIGGER_THRESHOLD:
                 status = "CRITICAL - RTH TRIGGERED!"
-                arduino.write(b'R') # Send Red Trigger
+                arduino.write(b'R') 
             else:
-                arduino.write(b'G') # Send Green Trigger
+                arduino.write(b'G') 
                 
-            # --- PC Console Output (The "Wow" Factor) ---
-            print(f"Temp: {current_temp:.1f}°C | "
+            # --- Final Output ---
+            print(f"*** SYSTEM: Temp: {current_temp:.1f}°C | "
                   f"Rise Rate: {rolling_rise_rate:.3f}°C/s | "
                   f"TR Risk: {probability*100:.1f}% | "
-                  f"[{status}]")
+                  f"[{status}] ***")
                   
-    except ValueError:
-        # Happens if Arduino sends garbage data while plugging in
-        pass
     except KeyboardInterrupt:
         print("\nShutting down Thermal Guardian...")
         arduino.close()
         break
+    except Exception as e:
+        # Catch any other weird errors so it doesn't fail silently
+        print(f"[FATAL DEBUG ERROR] Something broke: {e}")
